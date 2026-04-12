@@ -1,0 +1,139 @@
+#include "gsusbCanBusDevice.h"
+#include <QVariant>
+#include "gs_usb.hpp"
+
+// 将LCAN设备的CAN帧转换为Qt的CAN帧，并根据LCAN帧的属性设置Qt帧的类型
+static QCanBusFrame::FrameType determineFrameType(const CANFrame &frame) {
+    if(frame.is_error) {
+        return QCanBusFrame::ErrorFrame;
+    } else if(frame.is_fd()) {
+        return QCanBusFrame::DataFrame; // Qt的CAN总线框架没有专门的CAN FD帧类型，可以通过数据长度和标志位来区分
+    } else {
+        return QCanBusFrame::DataFrame;
+    }
+}
+
+// 扫描系统中的LCAN设备并返回它们的信息列表，供Qt的CAN总线框架使用
+QList<QCanBusDeviceInfo> GsUsbCanBusDevice::interfaces() {
+    QList<QCanBusDeviceInfo> result;
+    std::vector<USBDeviceInfo> devices = GsUsb::ScanDevices();
+    for (const auto &device : devices) {
+        if(!(device.is_candlelight)) continue; // 只列出LCAN设备
+
+        auto info = createDeviceInfo( QString::number(device.vid)+":"+QString::number(device.pid), QString(device.serial.c_str()),
+                                        "LCAN", 0, false, true);
+        result.append(info);
+    }
+    return result;
+}
+
+GsUsbCanBusDevice::GsUsbCanBusDevice(const QString &interfaceName, QObject *parent)
+    : QCanBusDevice(parent), minterfaceName(interfaceName), mRunning(false),
+        mBitrate(1000000), mCanFd(false)
+{
+}
+
+bool GsUsbCanBusDevice::open() {
+    if(minterfaceName.trimmed().isEmpty()) return false;
+
+    // 从接口名称中提取VID和PID
+    uint16_t vid = 0, pid = 0;
+    vid = minterfaceName.section(':', 0, 0).toUShort(nullptr, 10);
+    pid = minterfaceName.section(':', 1, 1).toUShort(nullptr, 10);
+
+    QVariant br = configurationParameter(QCanBusDevice::BitRateKey);
+
+    if(br.isValid()) {
+        bool ok = false;
+        int bitrate = br.toInt(&ok);
+        if(!ok || bitrate <= 0) {
+            setError("Invalid bitrate configuration", QCanBusDevice::ConfigurationError);
+            return false;
+        }
+        mBitrate = br.toUInt();
+    }
+
+    try{       mGsUsb = std::make_unique<GsUsb>(vid, pid);
+        if(!mGsUsb) {
+            setError("Failed to initialize device", QCanBusDevice::ConnectionError);
+            return false;
+        }
+
+        mGsUsb->Setup(mBitrate);
+        mGsUsb->Start();
+    }catch(const std::exception &e){
+        setError(QString("Failed to open device: ") + e.what(), QCanBusDevice::ConnectionError);
+        return false;
+    }
+
+    // 开启接收线程
+    mRunning.store(true);
+    mRxThread = std::thread(&GsUsbCanBusDevice::rxLoop, this);
+
+    setState(ConnectedState);
+
+    return true;
+}
+
+void GsUsbCanBusDevice::close() {
+    // 停止接收线程
+    if(mRunning) {
+        mRunning.store(false);
+        if(mRxThread.joinable()) {
+            mRxThread.join();
+        }
+    }
+
+    if(mGsUsb) {
+        try{
+            mGsUsb->Stop();
+            mGsUsb.reset();
+        } catch(const std::exception &e) {
+            setError(QString("Failed to close device: ") + e.what(), QCanBusDevice::ConnectionError);
+        }
+    }
+    setState(QCanBusDevice::UnconnectedState);
+}
+
+bool GsUsbCanBusDevice::writeFrame(const QCanBusFrame &frame) {
+    if(!mGsUsb) return false;
+    // 发送CAN帧到设备
+    std::vector<uint8_t> data(frame.payload().begin(), frame.payload().end());
+    if(mGsUsb->SendFrame(frame.frameId(), data)) {
+        emit
+        framesWritten(1);
+        return true;
+    }
+    setError("Failed to send frame", QCanBusDevice::WriteError);
+    return false;
+}
+
+QString GsUsbCanBusDevice::interpretErrorFrame(const QCanBusFrame &frame) {
+    Q_UNUSED(frame);
+    return QString();
+}
+
+void GsUsbCanBusDevice::rxLoop(){
+    while(mRunning) {
+            auto frames = mGsUsb->GetReceivedFrames();
+            if(frames.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+
+            QVector<QCanBusFrame> qframes;
+
+            // 将LCAN设备的CAN帧转换为Qt的CAN帧，并根据LCAN帧的属性设置Qt帧的类型
+            for(const auto &frame : frames){
+                QCanBusFrame qframe;
+                qframe.setFrameId(frame.can_id);
+                qframe.setFrameType(determineFrameType(frame));
+                qframe.setBitrateSwitch(false); // LCAN设备不支持位速率切换
+                qframe.setPayload(QByteArray(reinterpret_cast<const char *>(frame.data.data()), frame.data.size()));
+                qframe.setExtendedFrameFormat(true);    // vesc 默认使用扩展帧格式
+
+                qframes.append(qframe);
+            }
+            enqueueReceivedFrames(qframes);
+    }
+}
