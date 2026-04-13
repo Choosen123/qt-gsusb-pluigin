@@ -5,7 +5,7 @@
 
 class GsUsbCanBusPlugin : public QObject, public QCanBusFactoryV2 {
     Q_OBJECT
-    Q_PLUGIN_METADATA(IID "org.qt-project.Qt.QCanBusFactoryV2" FILE "gsusb-plugin.json")
+    Q_PLUGIN_METADATA(IID "org.qt-project.Qt.QCanBusFactory" FILE "gsusb-plugin.json")
     Q_INTERFACES(QCanBusFactoryV2)
 
 public:

@@ -1,5 +1,6 @@
 #include "gsusbCanBusDevice.h"
 #include <QVariant>
+#include <QStringList>
 #include "gs_usb.hpp"
 
 // 将LCAN设备的CAN帧转换为Qt的CAN帧，并根据LCAN帧的属性设置Qt帧的类型
@@ -34,14 +35,31 @@ GsUsbCanBusDevice::GsUsbCanBusDevice(const QString &interfaceName, QObject *pare
 }
 
 bool GsUsbCanBusDevice::open() {
-    if(minterfaceName.trimmed().isEmpty()) return false;
+    if(minterfaceName.trimmed().isEmpty()) {
+        setError("Interface name cannot be empty.", QCanBusDevice::ConfigurationError);
+        return false;
+    }
+
+    const QStringList parts = minterfaceName.split(':');
+    if(parts.size() != 2) {
+        setError("Invalid interface name format, expected VID:PID.", QCanBusDevice::ConfigurationError);
+        return false;
+    }
 
     // 从接口名称中提取VID和PID
     uint16_t vid = 0, pid = 0;
-    vid = minterfaceName.section(':', 0, 0).toUShort(nullptr, 10);
-    pid = minterfaceName.section(':', 1, 1).toUShort(nullptr, 10);
+    bool vidOk = false;
+    bool pidOk = false;
+    vid = parts.at(0).toUShort(&vidOk, 0);
+    pid = parts.at(1).toUShort(&pidOk, 0);
+    if(!vidOk || !pidOk) {
+        setError("Invalid VID or PID in interface name.", QCanBusDevice::ConfigurationError);
+        return false;
+    }
 
     QVariant br = configurationParameter(QCanBusDevice::BitRateKey);
+    QVariant canFdCfg = configurationParameter(QCanBusDevice::CanFdKey);
+    mCanFd = canFdCfg.toBool();
 
     if(br.isValid()) {
         bool ok = false;
@@ -53,15 +71,23 @@ bool GsUsbCanBusDevice::open() {
         mBitrate = br.toUInt();
     }
 
-    try{       mGsUsb = std::make_unique<GsUsb>(vid, pid);
+    setState(ConnectingState);
+
+    try{
+        mGsUsb = std::make_unique<GsUsb>(vid, pid);
         if(!mGsUsb) {
             setError("Failed to initialize device", QCanBusDevice::ConnectionError);
             return false;
         }
 
         mGsUsb->Setup(mBitrate);
-        mGsUsb->Start();
+        mGsUsb->Start(mCanFd);
+    }catch(const std::runtime_error& e){
+        setState(UnconnectedState);
+        setError(QString("Failed to open device: ") + e.what(), QCanBusDevice::ConnectionError);
+        return false;
     }catch(const std::exception &e){
+        setState(UnconnectedState);
         setError(QString("Failed to open device: ") + e.what(), QCanBusDevice::ConnectionError);
         return false;
     }
@@ -96,15 +122,24 @@ void GsUsbCanBusDevice::close() {
 }
 
 bool GsUsbCanBusDevice::writeFrame(const QCanBusFrame &frame) {
-    if(!mGsUsb) return false;
-    // 发送CAN帧到设备
-    std::vector<uint8_t> data(frame.payload().begin(), frame.payload().end());
-    if(mGsUsb->SendFrame(frame.frameId(), data)) {
-        emit
-        framesWritten(1);
-        return true;
+    if(!mGsUsb) {
+        setError("Device is not open", QCanBusDevice::WriteError);
+        return false;
     }
-    setError("Failed to send frame", QCanBusDevice::WriteError);
+
+    // 发送CAN帧到设备
+    const auto data = frame.payload();
+    std::vector<uint8_t> can_data(data.constBegin(), data.constEnd());
+
+    try{
+        if(mGsUsb->SendFrame(frame.frameId(), can_data)) {
+            emit framesWritten(1);
+            return true;
+        }
+    }catch (const std::exception& e){
+        setError(QString("Failed to send frame: ") + e.what(), QCanBusDevice::WriteError);
+        return false;
+    }
     return false;
 }
 
@@ -115,6 +150,12 @@ QString GsUsbCanBusDevice::interpretErrorFrame(const QCanBusFrame &frame) {
 
 void GsUsbCanBusDevice::rxLoop(){
     while(mRunning) {
+            if(!mGsUsb) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                setError("device is not open", QCanBusDevice::ConnectionError);
+                continue;
+            }
+
             auto frames = mGsUsb->GetReceivedFrames();
             if(frames.empty()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -128,7 +169,8 @@ void GsUsbCanBusDevice::rxLoop(){
                 QCanBusFrame qframe;
                 qframe.setFrameId(frame.can_id);
                 qframe.setFrameType(determineFrameType(frame));
-                qframe.setBitrateSwitch(false); // LCAN设备不支持位速率切换
+                qframe.setFlexibleDataRateFormat(frame.is_fd());
+                qframe.setBitrateSwitch(frame.is_brs());
                 qframe.setPayload(QByteArray(reinterpret_cast<const char *>(frame.data.data()), frame.data.size()));
                 qframe.setExtendedFrameFormat(true);    // vesc 默认使用扩展帧格式
 

@@ -228,16 +228,38 @@ void GsUsb::ReceiveLoop(){
                 continue;
             }
 
-            uint32_t echo_id, can_id;
-            uint8_t dlc, chan, flags, reserved;
+            uint32_t echo_id = 0;
+            uint32_t can_id = 0;
+            uint8_t dlc = 0;
+            uint8_t chan = 0;
+            uint8_t flags = 0;
+            uint8_t reserved = 0;
 
             if(transferred >=12){
-                echo_id = *reinterpret_cast<uint32_t*>(buffer);
-                can_id = *reinterpret_cast<uint32_t*>(buffer + 4);
+                std::memcpy(&echo_id, buffer, sizeof(echo_id));
+                std::memcpy(&can_id, buffer + 4, sizeof(can_id));
                 dlc = buffer[8];
                 chan = buffer[9];
                 flags = buffer[10];
                 reserved = buffer[11];
+                (void)chan;
+                (void)reserved;
+
+                const size_t payload_len = DlcCodeToLen(dlc);
+                const bool is_fd = (flags & GS_CAN_FLAG_FD) != 0;
+
+                // 不是fdcan长度过长
+                if(!is_fd && payload_len > 8) {
+                    std::cerr << "Invalid classic CAN DLC: " << static_cast<int>(dlc) << std::endl;
+                    continue;
+                }
+
+                // 实际传输数据量不够
+                if(transferred < static_cast<int>(12 + payload_len)) {
+                    std::cerr << "Short USB CAN packet, transferred: " << transferred
+                              << " expected >= " << (12 + payload_len) << std::endl;
+                    continue;
+                }
 
                 if(echo_id == 0xFFFFFFFF){
                     if(can_id & CAN_ERR_FLAG){
@@ -249,7 +271,7 @@ void GsUsb::ReceiveLoop(){
                         error_frame.dlc = dlc;
                         error_frame.flags = flags;
                         error_frame.timestamp = GetTimestamp();
-                        error_frame.data.assign(buffer + 12, buffer + 12 + DlcCodeToLen(dlc));
+                        error_frame.data.assign(buffer + 12, buffer + 12 + payload_len);
                         error_frame.is_error = true;
 
                         {
@@ -269,7 +291,7 @@ void GsUsb::ReceiveLoop(){
                         frame.dlc = dlc;
                         frame.flags = flags;
                         frame.timestamp = GetTimestamp();
-                        frame.data.assign(buffer + 12, buffer + 12 + DlcCodeToLen(dlc));
+                        frame.data.assign(buffer + 12, buffer + 12 + payload_len);
 
                         {
                             std::lock_guard<std::mutex> lock(rx_queue_mutex);
@@ -318,7 +340,7 @@ bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool us
 
     if(use_fd){
         if(len > 64){
-            std::cerr << "Data length exceeds maximum for CAN FD: " << len << " bytes" << std::endl;
+            throw std::runtime_error("Data length exceeds maximum for CAN FD: " + std::to_string(len) + " bytes");
             return false;
         }
         dlc_code = GsUsb::LenToDlcCode(len);
@@ -329,7 +351,7 @@ bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool us
         packet_size = 76;
     }else{
         if(len > 8){
-            std::cerr << "Data length exceeds maximum for classic CAN: " << len << " bytes" << std::endl;
+            throw std::runtime_error("Data length exceeds maximum for classic CAN: " + std::to_string(len) + " bytes");
             return false;
         }
         dlc_code = GsUsb::LenToDlcCode(len);
@@ -365,7 +387,7 @@ bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool us
         tx_count.fetch_add(1);
         return true;
     }else{
-        std::cerr << "Failed to send CAN FD frame: " << libusb_error_name(ret) << std::endl;
+        throw std::runtime_error("Failed to send CAN frame: " + std::string(libusb_error_name(ret)));
 
         if(ret == LIBUSB_ERROR_BUSY || ret == LIBUSB_ERROR_PIPE){
             std::cerr << "Buffer might be full, draining..." << std::endl;
@@ -402,7 +424,7 @@ std::vector<USBDeviceInfo> GsUsb::ScanDevices(){
 
     libusb_device **devs;
     libusb_device *found = NULL;
-    ssize_t cnt = libusb_get_device_list(NULL, &devs);
+    ssize_t cnt = libusb_get_device_list(scan_ctx, &devs);
     ssize_t i = 0;
 
     if (cnt < 0){
