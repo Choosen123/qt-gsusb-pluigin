@@ -332,7 +332,7 @@ std::vector<CANFrame> GsUsb::GetReceivedFrames(size_t max_count){
     return frames;
 }
 
-bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool use_fd, bool use_brs){
+bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool use_fd, bool use_brs, bool extended){
     uint16_t len = data.size();
     uint8_t flags = 0;
     int packet_size = 0;
@@ -359,7 +359,7 @@ bool GsUsb::SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool us
         packet_size = 20; // 12字节头 + 8字节数据
     }
 
-    if(can_id > 0x7FF){
+    if(extended){
         can_id |= 0x80000000; // 设置扩展帧标志
     }
 

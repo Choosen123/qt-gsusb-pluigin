@@ -67,7 +67,7 @@ struct USBDeviceInfo{
     std::string to_string() const {
         char buf[256];
         snprintf(buf, sizeof(buf), "VID:0x%04X PID:0x%04X Bus:%d Addr:%d - %s %s (SN:%s)",
-                vid, pid, bus, addr, 
+                vid, pid, bus, addr,
                 manufacturer.c_str(), product.c_str(), serial.c_str());
         return std::string(buf);
     }
@@ -97,7 +97,7 @@ public:
     void Start(bool use_fd = false);
     void Stop();
 
-    bool SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool use_fd = false, bool use_brs = false);
+    bool SendFrame(uint32_t can_id, const std::vector<uint8_t>& data, bool use_fd = false, bool use_brs = false, bool extended = false);
     std::vector<CANFrame> GetReceivedFrames(size_t max_count = 100);
 
     uint64_t GetRxCount() const { return rx_count.load(); };

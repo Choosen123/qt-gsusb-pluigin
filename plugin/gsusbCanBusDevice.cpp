@@ -130,9 +130,12 @@ bool GsUsbCanBusDevice::writeFrame(const QCanBusFrame &frame) {
     // 发送CAN帧到设备
     const auto data = frame.payload();
     std::vector<uint8_t> can_data(data.constBegin(), data.constEnd());
+    bool use_fd = frame.hasFlexibleDataRateFormat();
+    bool use_brs = frame.hasBitrateSwitch();
+    bool extended = frame.hasExtendedFrameFormat();
 
     try{
-        if(mGsUsb->SendFrame(frame.frameId(), can_data)) {
+        if(mGsUsb->SendFrame(frame.frameId(), can_data, false, false, extended)) {
             emit framesWritten(1);
             return true;
         }
